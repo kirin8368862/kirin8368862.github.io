@@ -400,43 +400,86 @@
 
         // ================= 安太歲 / 光明燈：登記與繳費統計 =================
         // 三個分頁欄位相同：A序號 B姓名 C安太歲 D光明燈上層 E光明燈下層 … K已繳費姓名
-        const TEMPLE_COL = { id: '_col_0', name: '_col_1', taiSui: '_col_2', lightUpper: '_col_3', lightLower: '_col_4', payer: '_col_10' };
+        const TEMPLE_COL = { id: '_col_0', name: '_col_1', taiSui: '_col_2', lightUpper: '_col_3', lightLower: '_col_4', payDate: '_col_9', payer: '_col_10' };
 
         // 只有「打勾」才算有登記（填 1 或其他文字不算；Google 核取方塊匯出為 TRUE 也算）
         const isTicked = (val) => /^(✓|✔|☑|✅|√|V|TRUE)$/i.test(String(val || '').replace(/\uFE0F/g, '').trim());
         const cleanName = (val) => String(val || '').replace(/\s+/g, '');
 
+        // 同名辨認：同一家人登記時號碼相連、繳費時也會同一天連著入帳。
+        // 找出與這筆繳費「同一天」且序號在前後 2 號內的人，K 欄位置越近、號碼越近，分數越高。
+        const FAMILY_RANGE = 2;
+        const pickSameName = (payment, candidates, payments, posOf) => {
+            const scored = candidates.map(item => {
+                let score = 0;
+                const family = [];
+                payments.forEach(o => {
+                    const pos = posOf.get(o.n);
+                    if (o.n === payment.n || o.date !== payment.date || pos === undefined || pos < 0) return;
+                    const gap = Math.abs(pos - item.pos);
+                    if (gap === 0 || gap > FAMILY_RANGE) return;
+                    score += 1 / (gap * Math.abs(o.k - payment.k));
+                    family.push(o.n);
+                });
+                return { item, score, family };
+            }).sort((a, b) => b.score - a.score);
+            // 沒有家人一起繳，或兩邊分數太接近 → 不確定，交由人工確認
+            const sure = scored[0].score > 0 && (scored.length < 2 || scored[0].score >= scored[1].score * 1.5);
+            return { ...scored[0], sure };
+        };
+
         // regCol：此分頁對應的打勾欄；layer：光明燈 1=上層 2=下層（安太歲為 0）；label：顯示名稱
         const extractTemple = (regCol, layer, label) => (parsed) => {
             // K 欄：姓名 → 繳費筆數（標題下方第一列就有繳費資料，不可略過）
             const payCount = new Map();
-            parsed.forEach(row => {
+            const payments = [];
+            parsed.forEach((row, k) => {
                 const payer = cleanName(row[TEMPLE_COL.payer]);
-                if (payer && payer !== '摘要' && payer !== '姓名') payCount.set(payer, (payCount.get(payer) || 0) + 1);
+                if (payer && payer !== '摘要' && payer !== '姓名') {
+                    payCount.set(payer, (payCount.get(payer) || 0) + 1);
+                    payments.push({ n: payer, date: String(row[TEMPLE_COL.payDate] || '').trim(), k });
+                }
             });
 
             const listed = new Map(); // 名單上所有姓名 → 此項目欄位的內容（說明異常原因用）
             const regCount = new Map();
             const registered = [];
-            parsed.forEach(row => {
+            const posOf = new Map(); // 姓名 → 名單上的位置（同名者記為 -1，不拿來當判斷依據）
+            parsed.forEach((row, pos) => {
                 const n = cleanName(row[TEMPLE_COL.name]);
                 if (!n || n === '姓名') return;
                 const mark = String(row[regCol] || '').trim();
+                posOf.set(n, posOf.has(n) ? -1 : pos);
                 if (!listed.get(n)) listed.set(n, mark);
                 if (!isTicked(mark)) return;
                 regCount.set(n, (regCount.get(n) || 0) + 1);
-                registered.push({ id: String(row[TEMPLE_COL.id] || '').trim(), n, t: layer, r: 1, p: 0, x: 0, note: '' });
+                registered.push({ id: String(row[TEMPLE_COL.id] || '').trim(), n, pos, t: layer, r: 1, p: 0, x: 0, note: '', sure: false });
             });
 
-            // 逐筆對應繳費：同名者一筆繳費只抵一位
+            // 逐筆對應繳費：一筆繳費只抵一位
             const remain = new Map(payCount);
-            registered.forEach(item => {
-                const left = remain.get(item.n) || 0;
-                if (left > 0) { item.p = 1; remain.set(item.n, left - 1); }
-                const paidRows = payCount.get(item.n) || 0;
-                if (paidRows > 0 && paidRows < regCount.get(item.n)) {
-                    item.note = `同名 ${regCount.get(item.n)} 位、繳費 ${paidRows} 筆，請人工確認是哪一位`;
-                }
+            regCount.forEach((total, n) => {
+                const people = registered.filter(i => i.n === n);
+                const rows = payments.filter(o => o.n === n);
+                remain.set(n, Math.max(0, rows.length - total));
+                if (rows.length >= total) { people.forEach(i => { i.p = 1; }); return; }
+                if (rows.length === 0) return;
+
+                // 同名且只有部分人繳費 → 依相近號家人判斷是哪一位
+                let allSure = true;
+                rows.forEach(row => {
+                    const best = pickSameName(row, people.filter(i => !i.p), payments, posOf);
+                    best.item.p = 1;
+                    best.item.family = best.family;
+                    if (!best.sure) allSure = false;
+                });
+                const paidIds = people.filter(i => i.p).map(i => i.id).join('、');
+                people.forEach(i => {
+                    i.sure = allSure;
+                    if (!allSure) i.note = `同名 ${total} 位、繳費 ${rows.length} 筆，沒有足夠的相近號家人可判斷，暫列序號 ${paidIds} 已繳，請人工確認`;
+                    else if (i.p) i.note = `同名 ${total} 位，依相近號 ${i.family.join('、')} 同日繳費判定為這位`;
+                    else i.note = `同名 ${total} 位，已繳費的判定為序號 ${paidIds}`;
+                });
             });
 
             // 有繳費但對不到登記者 → 繳費異常
@@ -464,7 +507,7 @@
         const DEFAULT_RECORD_DATA = [ { group: "1", role: "宮生", name: "傅沛柔", date: "114年12月" } ];
         const DEFAULT_TAISUI_DATA = [{id:"1",n:"測試資料",t:0,r:1,p:1,x:0,note:""}];
         const DEFAULT_LIGHT_DATA = [{id:"1",n:"測試資料",t:1,r:1,p:1,x:0,note:""}];
-        const DEFAULT_TRIP_DATA = [ { id: 1, name: "測試資料", isPaid: true, paidAmount: 0, isUnregistered: false } ];
+        const DEFAULT_TRIP_DATA = [ { id: 1, rawName: "測試資料", name: "測試資料", roomType: "", isPaid: true, paidAmount: 0, isUnregistered: false } ];
         const DEFAULT_DONATION_DATA = [{ id: 1, item: "白米", name: "測試善人", amount: 500, date: "2023/10/01", memo: "" }];
         const DEFAULT_MEMBER_DATA = [{ id: 1, name: "測試會員" }];
         const DEFAULT_BIRTHDAY_DATA = [{ id: 1, name: "測試信眾", type: "大組", amount: 1200 }];
@@ -1298,7 +1341,7 @@
                 let expectedTotal = 0, paidTotal = 0, unpaidTotal = 0, anomalyTotal = 0;
                 
                 FujianTripDataRaw.forEach(i => {
-                    if (!searchTerm || i.name.includes(searchTerm) || i.rawName.includes(searchTerm)) {
+                    if (!searchTerm || i.name.includes(searchTerm) || (i.rawName && i.rawName.includes(searchTerm))) {
                         const expected = getFujianExpectedAmount(i.roomType);
                         if (!i.isUnregistered) expectedTotal += expected;
 
@@ -1315,9 +1358,9 @@
                 });
                 
                 return {
-                    reg: FujianTripDataRaw.filter(i => (!searchTerm || i.name.includes(searchTerm) || i.rawName.includes(searchTerm)) && !i.isUnregistered).length,
-                    paid: FujianTripDataRaw.filter(i => (!searchTerm || i.name.includes(searchTerm) || i.rawName.includes(searchTerm)) && i.isPaid && !i.isUnregistered).length,
-                    unpaid: FujianTripDataRaw.filter(i => (!searchTerm || i.name.includes(searchTerm) || i.rawName.includes(searchTerm)) && !i.isPaid && !i.isUnregistered).length,
+                    reg: FujianTripDataRaw.filter(i => (!searchTerm || i.name.includes(searchTerm) || (i.rawName && i.rawName.includes(searchTerm))) && !i.isUnregistered).length,
+                    paid: FujianTripDataRaw.filter(i => (!searchTerm || i.name.includes(searchTerm) || (i.rawName && i.rawName.includes(searchTerm))) && i.isPaid && !i.isUnregistered).length,
+                    unpaid: FujianTripDataRaw.filter(i => (!searchTerm || i.name.includes(searchTerm) || (i.rawName && i.rawName.includes(searchTerm))) && !i.isPaid && !i.isUnregistered).length,
                     anomaly: anomalyTotal, expectedAmount: expectedTotal, paidAmount: paidTotal, unpaidAmount: unpaidTotal
                 };
             }, [FujianTripDataRaw, searchTerm, getFujianExpectedAmount]);
@@ -1813,8 +1856,8 @@
                         <div className={`px-3.5 py-1.5 rounded-xl flex items-center gap-1.5 border-2 font-black ${item.p ? 'bg-emerald-50 border-emerald-300 text-emerald-800' : 'bg-slate-50 border-slate-200 text-slate-500'}`}>{item.p ? '已繳費' : '未繳費'}</div>
                     </div>
                     {item.note && (
-                        <div className="w-full pl-3 text-base font-black text-rose-800 flex items-start gap-2">
-                            <Icons.Alert className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />
+                        <div className={`w-full pl-3 text-base font-black flex items-start gap-2 ${item.sure ? 'text-slate-600' : 'text-rose-800'}`}>
+                            <Icons.Alert className={`w-5 h-5 flex-shrink-0 mt-0.5 ${item.sure ? 'text-slate-400' : 'text-rose-600'}`} />
                             <span>{item.x ? '已繳費，但' : ''}{item.note}</span>
                         </div>
                     )}
@@ -2702,8 +2745,8 @@
                                                 <div className={`px-3.5 py-1.5 rounded-xl flex items-center gap-1.5 border-2 font-black ${item.p ? 'bg-emerald-50 border-emerald-300 text-emerald-800' : 'bg-slate-50 border-slate-200 text-slate-500'}`}>{item.p ? '已繳費' : '未繳費'}</div>
                                             </div>
                                             {item.note && (
-                                                <div className="w-full pl-3 text-base font-black text-rose-800 flex items-start gap-2">
-                                                    <Icons.Alert className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />
+                                                <div className={`w-full pl-3 text-base font-black flex items-start gap-2 ${item.sure ? 'text-slate-600' : 'text-rose-800'}`}>
+                                                    <Icons.Alert className={`w-5 h-5 flex-shrink-0 mt-0.5 ${item.sure ? 'text-slate-400' : 'text-rose-600'}`} />
                                                     <span>{item.x ? '已繳費，但' : ''}{item.note}</span>
                                                 </div>
                                             )}
